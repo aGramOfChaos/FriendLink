@@ -47,9 +47,14 @@ const DEFAULT_STATE = {
   xpHistory: [],
 };
 
-// =========================
-// V2: FRIEND MEANING LAYER
-// =========================
+const STREAK_MILESTONES = { 3: 5, 7: 15, 14: 25, 30: 50 };
+
+const CHECK_IN_FLAVOR = {
+  texted: ["Quick hello, big warmth!", "A little ping goes a long way.", "You showed up today."],
+  called: ["Voice beats silence every time.", "Hearing them matters.", "Real connection unlocked."],
+  hungout: ["Core memory created!", "Quality time = max XP.", "This is what bonds are made of."],
+  planned: ["Future-you will thank you.", "Intent counts. Streak protected.", "The plan is the promise."],
+};
 
 function getFriendTitle(level) {
   if (level <= 1) return "Acquaintance";
@@ -59,11 +64,162 @@ function getFriendTitle(level) {
   return "Legendary Connection";
 }
 
+function getPlayerTitle(level) {
+  const titles = [
+    "Newcomer",
+    "Social Seedling",
+    "Connector",
+    "Bond Builder",
+    "Friendship Champion",
+  ];
+  return titles[Math.min(level, 5) - 1] || titles[0];
+}
+
 function getHpMoodLabel(hp) {
   if (hp <= 10) return "💔 Drifting Away";
   if (hp <= 40) return "😕 Needs Attention";
   if (hp <= 70) return "🙂 Stable";
   return "💖 Thriving";
+}
+
+function pickFlavor(actionKey) {
+  const lines = CHECK_IN_FLAVOR[actionKey] || ["Nice work staying in touch!"];
+  return lines[Math.floor(Math.random() * lines.length)];
+}
+
+function getNewAchievements(before, after) {
+  return after.filter((a) => !before.some((b) => b.id === a.id));
+}
+
+function computeCheckIn(prev, friendId, actionKey, now) {
+  const effects = [];
+  const action = CHECK_ACTIONS.find((a) => a.key === actionKey);
+  if (!action) return { state: prev, effects };
+
+  const friend = prev.friends.find((f) => f.id === friendId);
+  if (!friend) return { state: prev, effects };
+
+  const oldFriendLevel = getLevelFromXP(friend.xp);
+  const oldPlayerLevel = getLevelFromXP(prev.playerXP);
+  const hpBefore = friend.hp;
+  const wasCritical = hpBefore <= 10;
+  const period = FREQUENCY_MS[friend.contactFrequency];
+  const withinWindow = friend.lastCheckin && now - friend.lastCheckin <= period;
+
+  let streak = friend.streak;
+  if (action.freezeStreak) {
+    // keep streak
+  } else if (withinWindow) {
+    streak = (friend.streak || 0) + 1;
+  } else {
+    streak = 1;
+  }
+
+  let bonusPlayerXP = 0;
+  if (!action.freezeStreak && STREAK_MILESTONES[streak]) {
+    bonusPlayerXP = STREAK_MILESTONES[streak];
+    effects.push({
+      type: "celebration",
+      kind: "streak",
+      friend,
+      streak,
+      bonus: bonusPlayerXP,
+    });
+  }
+
+  if (hpBefore <= 40 && !action.freezeStreak) {
+    bonusPlayerXP += 5;
+    effects.push({ type: "toast", text: "💝 Care bonus +5 XP", variant: "bonus" });
+  }
+
+  const newHp = Math.min(100, friend.hp + action.hp);
+  const newXp = friend.xp + action.friendXP;
+  const newFriendLevel = getLevelFromXP(newXp);
+
+  const checkIns = [...friend.checkIns, { type: actionKey, timestamp: now }];
+  const updatedFriend = {
+    ...friend,
+    hp: newHp,
+    xp: newXp,
+    level: newFriendLevel,
+    streak,
+    lastCheckin: now,
+    checkIns,
+  };
+
+  const friends = prev.friends.map((f) => (f.id === friendId ? updatedFriend : f));
+  const checkInDayFriends = new Set();
+  friends.forEach((f) => {
+    if (f.checkIns?.some((c) => sameDay(c.timestamp, now))) {
+      checkInDayFriends.add(f.id);
+    }
+  });
+
+  const newPlayerXP = prev.playerXP + action.playerXP + bonusPlayerXP;
+  const newPlayerLevel = getLevelFromXP(newPlayerXP);
+  const newTotal = prev.totalCheckIns + 1;
+
+  const xpHistory = [
+    ...(prev.xpHistory || []),
+    { timestamp: now, playerXP: newPlayerXP },
+  ].slice(-30);
+
+  const achievementsBefore = prev.achievements;
+  let next = {
+    ...prev,
+    friends,
+    playerXP: newPlayerXP,
+    playerLevel: newPlayerLevel,
+    totalCheckIns: newTotal,
+    xpHistory,
+  };
+
+  next.achievements = evaluateAchievements(next, {
+    friendId,
+    wasCritical,
+    nowFull: wasCritical && newHp >= 100,
+    checkInDayFriends,
+  });
+
+  const totalPlayerGain = action.playerXP + bonusPlayerXP;
+
+  effects.push({
+    type: "card_reward",
+    friendId,
+    lines: [`+${action.hp} HP`, `+${action.friendXP} Bond XP`, `+${totalPlayerGain} Player XP`],
+  });
+  effects.push({
+    type: "toast",
+    text: `${action.title} · ${friend.emoji} ${friend.name}`,
+    variant: "action",
+  });
+  effects.push({ type: "toast", text: pickFlavor(actionKey), variant: "flavor" });
+  effects.push({ type: "toast", text: `+${totalPlayerGain} XP`, variant: "xp" });
+
+  if (newHp >= 100 && hpBefore < 100) {
+    effects.push({ type: "celebration", kind: "full_hp", friend: updatedFriend });
+  }
+
+  if (newFriendLevel > oldFriendLevel) {
+    effects.push({
+      type: "celebration",
+      kind: "friend_level",
+      friend: updatedFriend,
+      newLevel: newFriendLevel,
+    });
+    effects.push({ type: "level_glow", friendId });
+  }
+
+  if (newPlayerLevel > oldPlayerLevel) {
+    effects.push({ type: "celebration", kind: "player_level", newLevel: newPlayerLevel });
+  }
+
+  getNewAchievements(achievementsBefore, next.achievements).forEach((a) => {
+    const def = ACHIEVEMENTS_DEF.find((d) => d.id === a.id);
+    if (def) effects.push({ type: "celebration", kind: "achievement", achievement: def });
+  });
+
+  return { state: next, effects };
 }
 
 function getLevelFromXP(xp) {
@@ -301,6 +457,8 @@ body {
   flex-direction: column;
   gap: 12px;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
+  position: relative;
+  overflow: hidden;
 }
 
 .friend-card.critical {
@@ -675,19 +833,184 @@ body {
 .xp-toast {
   background: var(--card);
   box-shadow: var(--shadow);
-  padding: 10px 20px;
+  padding: 10px 18px;
   border-radius: 999px;
   font-weight: 800;
   color: var(--purple-dark);
-  animation: toast-float 1.8s ease forwards;
+  animation: toast-float 2.2s ease forwards;
   margin-bottom: 8px;
+  max-width: 90vw;
+  text-align: center;
+  font-size: 0.9rem;
+}
+
+.xp-toast.variant-xp {
+  background: linear-gradient(135deg, var(--lavender), var(--pink));
+  font-size: 1rem;
+}
+
+.xp-toast.variant-bonus {
+  background: linear-gradient(135deg, #fff3cd, var(--peach));
+  color: #b45309;
+}
+
+.xp-toast.variant-action {
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+
+.xp-toast.variant-flavor {
+  font-weight: 600;
+  font-size: 0.8rem;
+  color: var(--text-soft);
+  font-style: italic;
 }
 
 @keyframes toast-float {
-  0% { opacity: 0; transform: translateY(20px); }
-  15% { opacity: 1; transform: translateY(0); }
-  70% { opacity: 1; transform: translateY(-30px); }
-  100% { opacity: 0; transform: translateY(-50px); }
+  0% { opacity: 0; transform: translateY(16px) scale(0.95); }
+  12% { opacity: 1; transform: translateY(0) scale(1); }
+  75% { opacity: 1; transform: translateY(-24px); }
+  100% { opacity: 0; transform: translateY(-44px); }
+}
+
+.friend-card.level-up {
+  animation: levelUpGlow 1s ease;
+}
+
+.friend-card.check-in-pop {
+  animation: checkInPop 0.45s ease;
+}
+
+@keyframes levelUpGlow {
+  0% { transform: scale(1); box-shadow: var(--shadow); }
+  40% { transform: scale(1.02); box-shadow: 0 0 32px rgba(155, 140, 255, 0.65); }
+  100% { transform: scale(1); box-shadow: var(--shadow); }
+}
+
+@keyframes checkInPop {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.015); }
+  100% { transform: scale(1); }
+}
+
+.card-reward-burst {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  z-index: 5;
+  animation: burst-fade 1.4s ease forwards;
+}
+
+.card-reward-burst span {
+  background: rgba(255, 255, 255, 0.95);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  color: var(--purple-dark);
+  box-shadow: var(--shadow);
+}
+
+@keyframes burst-fade {
+  0% { opacity: 0; transform: scale(0.9); }
+  20% { opacity: 1; transform: scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: scale(1.05); }
+}
+
+.celebration-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(74, 64, 99, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 300;
+  padding: 20px;
+  animation: fade-in 0.25s ease;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.celebration-card {
+  background: white;
+  border-radius: 28px;
+  padding: 32px 28px;
+  max-width: 360px;
+  width: 100%;
+  text-align: center;
+  box-shadow: 0 12px 48px rgba(107, 92, 231, 0.25);
+  animation: celebrate-pop 0.5s cubic-bezier(0.34, 1.56, 0.64, 1);
+  position: relative;
+  overflow: hidden;
+}
+
+@keyframes celebrate-pop {
+  0% { transform: scale(0.7); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.celebration-emoji {
+  font-size: 4rem;
+  line-height: 1.2;
+  animation: celebrate-bounce 0.8s ease 0.2s both;
+}
+
+@keyframes celebrate-bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-16px); }
+}
+
+.celebration-card h2 {
+  font-size: 1.35rem;
+  color: var(--purple-dark);
+  margin-top: 12px;
+  font-weight: 800;
+}
+
+.celebration-card p {
+  font-size: 0.95rem;
+  color: var(--text-soft);
+  margin-top: 8px;
+  line-height: 1.4;
+}
+
+.celebration-card .celebration-sub {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--purple);
+  margin-top: 12px;
+  padding: 6px 14px;
+  background: var(--lavender);
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.celebration-dismiss {
+  margin-top: 20px;
+  width: 100%;
+}
+
+.confetti-piece {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  animation: confetti-fall 1.8s ease-out forwards;
+  opacity: 0.9;
+}
+
+@keyframes confetti-fall {
+  0% { transform: translateY(-20px) rotate(0deg); opacity: 1; }
+  100% { transform: translateY(280px) rotate(720deg); opacity: 0; }
 }
 
 .modal-backdrop {
@@ -708,16 +1031,6 @@ body {
   max-width: 400px;
   width: 100%;
   box-shadow: var(--shadow);
-}
-
-.friend-card.level-up {
-  animation: levelUpGlow 0.8s ease;
-}
-
-@keyframes levelUpGlow {
-  0% { transform: scale(1); box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
-  50% { transform: scale(1.02); box-shadow: 0 0 25px rgba(155,140,255,0.6); }
-  100% { transform: scale(1); }
 }
 
 .modal h3 { margin-bottom: 12px; color: var(--purple-dark); }
@@ -773,12 +1086,98 @@ function Creature({ creatureType, level, hp, bouncing }) {
   );
 }
 
-function FriendCard({ friend, onCheckIn, bouncingId }) {
-  const level = getLevelFromXP(friend.xp);
-  const critical = friend.hp <= 10;
+function Confetti() {
+  const colors = ["#9b8cff", "#ff9ecd", "#b8f5d4", "#ffe4c9", "#ffb4a2"];
+  return (
+    <>
+      {Array.from({ length: 24 }, (_, i) => (
+        <span
+          key={i}
+          className="confetti-piece"
+          style={{
+            left: `${(i * 4.3) % 100}%`,
+            top: `${-10 + (i % 5) * 4}%`,
+            background: colors[i % colors.length],
+            animationDelay: `${(i % 8) * 0.08}s`,
+          }}
+        />
+      ))}
+    </>
+  );
+}
+
+function CelebrationOverlay({ item, onDismiss }) {
+  if (!item) return null;
+
+  let emoji = "✨";
+  let title = "Amazing!";
+  let body = "";
+  let sub = "";
+
+  if (item.kind === "friend_level") {
+    emoji = `${item.friend.creatureType} ${item.friend.emoji}`;
+    title = "Bond Level Up!";
+    body = `${item.friend.name} is now Level ${item.newLevel}`;
+    sub = getFriendTitle(item.newLevel);
+  } else if (item.kind === "player_level") {
+    emoji = "⭐";
+    title = "You Leveled Up!";
+    body = `Player Level ${item.newLevel}`;
+    sub = getPlayerTitle(item.newLevel);
+  } else if (item.kind === "achievement") {
+    emoji = item.achievement.emoji;
+    title = "Achievement Unlocked!";
+    body = item.achievement.name;
+    sub = item.achievement.desc;
+  } else if (item.kind === "streak") {
+    emoji = "🔥";
+    title = `${item.streak}-Period Streak!`;
+    body = `You and ${item.friend.name} are on fire`;
+    sub = `+${item.bonus} bonus XP`;
+  } else if (item.kind === "full_hp") {
+    emoji = "💖";
+    title = "Fully Thriving!";
+    body = `${item.friend.name}'s friendship HP is maxed out`;
+    sub = "Keep the momentum going";
+  } else if (item.kind === "friend_hatch") {
+    emoji = item.friend.creatureType;
+    title = "New Friend Hatched!";
+    body = `${item.friend.emoji} ${item.friend.name} joined your party`;
+    sub = "Log a check-in to help them grow";
+  }
 
   return (
-    <article className={`friend-card ${critical ? "critical" : ""}`}>
+    <div className="celebration-backdrop" role="dialog" aria-modal="true">
+      <div className="celebration-card">
+        <Confetti />
+        <div className="celebration-emoji">{emoji}</div>
+        <h2>{title}</h2>
+        <p>{body}</p>
+        {sub && <div className="celebration-sub">{sub}</div>}
+        <button type="button" className="btn btn-primary celebration-dismiss" onClick={onDismiss}>
+          Continue
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FriendCard({ friend, onCheckIn, bouncingId, levelUpId, checkInPopId, cardReward }) {
+  const level = getLevelFromXP(friend.xp);
+  const critical = friend.hp <= 10;
+  const showBurst = cardReward?.friendId === friend.id;
+
+  return (
+    <article
+      className={`friend-card ${critical ? "critical" : ""} ${levelUpId === friend.id ? "level-up" : ""} ${checkInPopId === friend.id ? "check-in-pop" : ""}`}
+    >
+      {showBurst && (
+        <div className="card-reward-burst" key={cardReward.key}>
+          {cardReward.lines.map((line) => (
+            <span key={line}>{line}</span>
+          ))}
+        </div>
+      )}
       <div className="card-top">
         <Creature
           creatureType={friend.creatureType}
@@ -792,16 +1191,17 @@ function FriendCard({ friend, onCheckIn, bouncingId }) {
             <span>{friend.name}</span>
             <span className="level-badge">
               Lv {level} · {getFriendTitle(level)}
-           </span>
+            </span>
           </div>
-          
           {friend.streak > 0 && (
             <div className="streak">
               🔥 {friend.streak}
             </div>
           )}
           <div className="hp-wrap">
-            <label>HP {friend.hp}/100 · {getHpMoodLabel(friend.hp)}</label>
+            <label>
+              HP {friend.hp}/100 · {getHpMoodLabel(friend.hp)}
+            </label>
             <div className="hp-bar">
               <div
                 className="hp-fill"
@@ -838,6 +1238,10 @@ function FriendLinkApp() {
   const [tab, setTab] = useState("friends");
   const [toasts, setToasts] = useState([]);
   const [bouncingId, setBouncingId] = useState(null);
+  const [levelUpId, setLevelUpId] = useState(null);
+  const [checkInPopId, setCheckInPopId] = useState(null);
+  const [cardReward, setCardReward] = useState(null);
+  const [celebrationQueue, setCelebrationQueue] = useState([]);
   const [showResetModal, setShowResetModal] = useState(false);
   const [editingFriend, setEditingFriend] = useState(null);
   const [form, setForm] = useState({
@@ -846,16 +1250,15 @@ function FriendLinkApp() {
     creatureType: CREATURE_TYPES[0],
     contactFrequency: "weekly",
   });
-
-  const getFriendTitle = (level) => {
-    if (level <= 1) return "Acquaintance";
-    if (level === 2) return "Regular Contact";
-    if (level === 3) return "Close Friend";
-    if (level === 4) return "Strong Bond";
-    return "Legendary Connection";
-  };
   const importRef = useRef(null);
   const toastId = useRef(0);
+  const rewardKey = useRef(0);
+
+  const currentCelebration = celebrationQueue[0] || null;
+
+  const dismissCelebration = () => {
+    setCelebrationQueue((q) => q.slice(1));
+  };
 
   useEffect(() => {
     setState((prev) => {
@@ -870,12 +1273,32 @@ function FriendLinkApp() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
   }, [state]);
 
-  const addToast = (text) => {
+  const addToast = (text, variant = "default") => {
     const id = ++toastId.current;
-    setToasts((t) => [...t, { id, text }]);
+    setToasts((t) => [...t, { id, text, variant }]);
+    const duration = variant === "flavor" ? 2400 : 2200;
     setTimeout(() => {
       setToasts((t) => t.filter((x) => x.id !== id));
-    }, 1900);
+    }, duration);
+  };
+
+  const flushEffects = (effects) => {
+    const celebrations = [];
+    effects.forEach((e) => {
+      if (e.type === "celebration") celebrations.push(e);
+      else if (e.type === "toast") addToast(e.text, e.variant);
+      else if (e.type === "card_reward") {
+        rewardKey.current += 1;
+        setCardReward({ ...e, key: rewardKey.current });
+        setTimeout(() => setCardReward(null), 1400);
+      } else if (e.type === "level_glow") {
+        setLevelUpId(e.friendId);
+        setTimeout(() => setLevelUpId(null), 1000);
+      }
+    });
+    if (celebrations.length) {
+      setCelebrationQueue((q) => [...q, ...celebrations]);
+    }
   };
 
   const totalStreakDays = useMemo(
@@ -886,106 +1309,22 @@ function FriendLinkApp() {
   const playerProgress = xpProgressInLevel(state.playerXP);
 
   const handleCheckIn = (friendId, actionKey) => {
-    const action = CHECK_ACTIONS.find((a) => a.key === actionKey);
-    if (!action) return;
-
     const now = Date.now();
+    let effects = [];
 
     setState((prev) => {
-      const checkInDayFriends = new Set();
-      const friend = prev.friends.find((f) => f.id === friendId);
-      if (!friend) return prev;
-
-      const wasCritical = friend.hp <= 10;
-      const period = FREQUENCY_MS[friend.contactFrequency];
-      const withinWindow =
-        friend.lastCheckin && now - friend.lastCheckin <= period;
-
-      let streak = friend.streak;
-      if (action.freezeStreak) {
-        // freeze — keep streak as-is
-      } else if (withinWindow) {
-        streak = (friend.streak || 0) + 1;
-      } else {
-        streak = 1;
-      }
-
-      const newHp = Math.min(100, friend.hp + action.hp);
-      const newXp = friend.xp + action.friendXP;
-
-      const oldLevel = friend.level;
-      const newLevel = getLevelFromXP(newXp);
-      const leveledUp = newLevel > oldLevel;
-
-      const checkIns = [
-        ...friend.checkIns,
-        { type: actionKey, timestamp: now },
-      ];
-
-      const updatedFriend = {
-        ...friend,
-        hp: newHp,
-        xp: newXp,
-        level: newLevel,
-        streak,
-        lastCheckin: now,
-        checkIns,
-      };
-
-      if (leveledUp) {
-        addToast(`🎉 ${friend.name} reached Level ${newLevel}: ${getFriendTitle(newLevel)}`);
-      }
-
-      const friends = prev.friends.map((f) =>
-        f.id === friendId ? updatedFriend : f
-      );
-
-      const newPlayerXP = prev.playerXP + action.playerXP;
-      
-      const oldPlayerLevel = prev.playerLevel;
-      const newPlayerLevel = getLevelFromXP(newPlayerXP);
-      
-      if (newPlayerLevel > oldPlayerLevel) {
-        setTimeout(() => {
-          addToast(`⭐ You reached Player Level ${newPlayerLevel}!`);
-        }, 300);
-      }
-
-      const newTotal = prev.totalCheckIns + 1;
-
-      friends.forEach((f) => {
-        if (f.checkIns?.some((c) => sameDay(c.timestamp, now))) {
-          checkInDayFriends.add(f.id);
-        }
-      });
-
-      const xpHistory = [
-        ...(prev.xpHistory || []),
-        { timestamp: now, playerXP: newPlayerXP },
-      ].slice(-30);
-
-      let next = {
-        ...prev,
-        friends,
-        playerXP: newPlayerXP,
-        playerLevel: getLevelFromXP(newPlayerXP),
-        totalCheckIns: newTotal,
-        xpHistory,
-      };
-
-      next.achievements = evaluateAchievements(next, {
-        friendId,
-        wasCritical,
-        nowFull: wasCritical && newHp >= 100,
-        checkInDayFriends,
-      });
-
-      return next;
+      const result = computeCheckIn(prev, friendId, actionKey, now);
+      effects = result.effects;
+      return result.state;
     });
 
+    flushEffects(effects);
     setBouncingId(friendId);
-    setTimeout(() => setBouncingId(null), 600);
-    addToast(`+${action.playerXP} XP`);
+    setCheckInPopId(friendId);
+    setTimeout(() => {
+      setBouncingId(null);
+      setCheckInPopId(null);
+    }, 600);
   };
 
   const saveFriend = () => {
@@ -1022,14 +1361,23 @@ function FriendLinkApp() {
         createdAt: Date.now(),
         checkIns: [],
       };
-      setState((prev) => {
-        const next = {
-          ...prev,
-          friends: [...prev.friends, friend],
-        };
-        next.achievements = evaluateAchievements(next);
-        return next;
-      });
+      const achievementsBefore = state.achievements;
+      const nextWithFriend = { ...state, friends: [...state.friends, friend] };
+      const nextAchievements = evaluateAchievements(nextWithFriend);
+      const newAch = getNewAchievements(achievementsBefore, nextAchievements);
+
+      setState({ ...nextWithFriend, achievements: nextAchievements });
+
+      const celebrations = [
+        { kind: "friend_hatch", friend },
+        ...newAch
+          .map((a) => ({
+            kind: "achievement",
+            achievement: ACHIEVEMENTS_DEF.find((d) => d.id === a.id),
+          }))
+          .filter((c) => c.achievement),
+      ];
+      setCelebrationQueue((q) => [...q, ...celebrations]);
     }
     setForm({
       name: "",
@@ -1126,7 +1474,9 @@ function FriendLinkApp() {
       <header className="header">
         <h1>FriendLink</h1>
         <div className="header-meta">
-          <span className="level-pill">Player Lv {playerProgress.level}</span>
+          <span className="level-pill">
+            Lv {playerProgress.level} · {getPlayerTitle(playerProgress.level)}
+          </span>
           <div className="xp-bar-wrap">
             <label>{state.playerXP} XP</label>
             <div className="xp-bar">
@@ -1163,6 +1513,9 @@ function FriendLinkApp() {
                   friend={f}
                   onCheckIn={handleCheckIn}
                   bouncingId={bouncingId}
+                  levelUpId={levelUpId}
+                  checkInPopId={checkInPopId}
+                  cardReward={cardReward}
                 />
               ))}
             </div>
@@ -1410,11 +1763,16 @@ function FriendLinkApp() {
 
       <div className="toast-container">
         {toasts.map((t) => (
-          <div key={t.id} className="xp-toast">
+          <div
+            key={t.id}
+            className={`xp-toast${t.variant ? ` variant-${t.variant}` : ""}`}
+          >
             {t.text}
           </div>
         ))}
       </div>
+
+      <CelebrationOverlay item={currentCelebration} onDismiss={dismissCelebration} />
 
       {showResetModal && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
