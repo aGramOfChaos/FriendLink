@@ -47,6 +47,25 @@ const DEFAULT_STATE = {
   xpHistory: [],
 };
 
+// =========================
+// V2: FRIEND MEANING LAYER
+// =========================
+
+function getFriendTitle(level) {
+  if (level <= 1) return "Acquaintance";
+  if (level === 2) return "Regular Contact";
+  if (level === 3) return "Close Friend";
+  if (level === 4) return "Strong Bond";
+  return "Legendary Connection";
+}
+
+function getHpMoodLabel(hp) {
+  if (hp <= 10) return "💔 Drifting Away";
+  if (hp <= 40) return "😕 Needs Attention";
+  if (hp <= 70) return "🙂 Stable";
+  return "💖 Thriving";
+}
+
 function getLevelFromXP(xp) {
   if (xp >= 1500) return 5;
   if (xp >= 700) return 4;
@@ -691,6 +710,16 @@ body {
   box-shadow: var(--shadow);
 }
 
+.friend-card.level-up {
+  animation: levelUpGlow 0.8s ease;
+}
+
+@keyframes levelUpGlow {
+  0% { transform: scale(1); box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
+  50% { transform: scale(1.02); box-shadow: 0 0 25px rgba(155,140,255,0.6); }
+  100% { transform: scale(1); }
+}
+
 .modal h3 { margin-bottom: 12px; color: var(--purple-dark); }
 
 .modal p { font-size: 0.9rem; color: var(--text-soft); margin-bottom: 16px; }
@@ -761,15 +790,18 @@ function FriendCard({ friend, onCheckIn, bouncingId }) {
           <div className="friend-name">
             <span>{friend.emoji}</span>
             <span>{friend.name}</span>
-            <span className="level-badge">Lv {level}</span>
+            <span className="level-badge">
+              Lv {level} · {getFriendTitle(level)}
+           </span>
           </div>
+          
           {friend.streak > 0 && (
             <div className="streak">
               🔥 {friend.streak}
             </div>
           )}
           <div className="hp-wrap">
-            <label>HP {friend.hp}/100</label>
+            <label>HP {friend.hp}/100 · {getHpMoodLabel(friend.hp)}</label>
             <div className="hp-bar">
               <div
                 className="hp-fill"
@@ -814,6 +846,14 @@ function FriendLinkApp() {
     creatureType: CREATURE_TYPES[0],
     contactFrequency: "weekly",
   });
+
+  const getFriendTitle = (level) => {
+    if (level <= 1) return "Acquaintance";
+    if (level === 2) return "Regular Contact";
+    if (level === 3) return "Close Friend";
+    if (level === 4) return "Strong Bond";
+    return "Legendary Connection";
+  };
   const importRef = useRef(null);
   const toastId = useRef(0);
 
@@ -872,7 +912,10 @@ function FriendLinkApp() {
 
       const newHp = Math.min(100, friend.hp + action.hp);
       const newXp = friend.xp + action.friendXP;
+
+      const oldLevel = friend.level;
       const newLevel = getLevelFromXP(newXp);
+      const leveledUp = newLevel > oldLevel;
 
       const checkIns = [
         ...friend.checkIns,
@@ -889,11 +932,25 @@ function FriendLinkApp() {
         checkIns,
       };
 
+      if (leveledUp) {
+        addToast(`🎉 ${friend.name} reached Level ${newLevel}: ${getFriendTitle(newLevel)}`);
+      }
+
       const friends = prev.friends.map((f) =>
         f.id === friendId ? updatedFriend : f
       );
 
       const newPlayerXP = prev.playerXP + action.playerXP;
+      
+      const oldPlayerLevel = prev.playerLevel;
+      const newPlayerLevel = getLevelFromXP(newPlayerXP);
+      
+      if (newPlayerLevel > oldPlayerLevel) {
+        setTimeout(() => {
+          addToast(`⭐ You reached Player Level ${newPlayerLevel}!`);
+        }, 300);
+      }
+
       const newTotal = prev.totalCheckIns + 1;
 
       friends.forEach((f) => {
